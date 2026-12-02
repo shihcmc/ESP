@@ -1,1 +1,2 @@
-
+42OL_SHTC3_261202
+esp32 c3 mini oled 0.42，連接SHTC3(3.3V/GND/SDA接GPIO 5/SCL接GPIO 6)，加入每秒更新的時間戳記，每秒輸出結果在螢幕上。
