@@ -1,0 +1,1729 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+
+#include <ArduinoJson.h>
+#include <mbedtls/base64.h>
+
+#include <time.h>
+
+
+// =====================================================
+// 使用者設定
+// =====================================================
+
+const char* WIFI_SSID =
+  "RichAge_A5";
+
+const char* WIFI_PASSWORD =
+  "你的WiFi密碼";
+
+
+// GitHub Fine-grained PAT
+const char* GITHUB_TOKEN =
+  "github_pat_你的Token";
+
+
+// GitHub Repository
+const char* GITHUB_OWNER =
+  "shihcmc";
+
+const char* GITHUB_REPO =
+  "eps32-HT-data";
+
+const char* GITHUB_BRANCH =
+  "main";
+
+
+// =====================================================
+// I2C
+//
+// OLED + SHTC3 共用
+// =====================================================
+
+#define SDA_PIN 5
+#define SCL_PIN 6
+
+#define SHTC3_ADDR 0x70
+
+
+// =====================================================
+// OLED
+//
+// 0.42 inch
+// SSD1306
+// 72 x 40
+// =====================================================
+
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(
+  U8G2_R0,
+  U8X8_PIN_NONE,
+  SCL_PIN,
+  SDA_PIN
+);
+
+
+// =====================================================
+// NTP
+//
+// 台灣 UTC+8
+// =====================================================
+
+const char* NTP_SERVER1 =
+  "pool.ntp.org";
+
+const char* NTP_SERVER2 =
+  "time.google.com";
+
+const long GMT_OFFSET_SEC =
+  8 * 3600;
+
+const int DAYLIGHT_OFFSET_SEC =
+  0;
+
+
+// =====================================================
+// 時間控制
+// =====================================================
+
+// OLED / SHTC3 每秒
+const unsigned long SENSOR_INTERVAL =
+  1000;
+
+// WiFi 掉線30秒才重試
+const unsigned long WIFI_RETRY_INTERVAL =
+  30000;
+
+unsigned long lastSensorTime = 0;
+unsigned long lastWiFiRetry = 0;
+
+
+// =====================================================
+// 最新 SHTC3 資料
+// =====================================================
+
+float latestTemperature = 0.0;
+float latestHumidity = 0.0;
+
+bool sensorDataValid = false;
+
+
+// =====================================================
+// NTP 狀態
+// =====================================================
+
+bool timeSynced = false;
+
+
+// =====================================================
+// 防止10分鐘內重複上傳
+// =====================================================
+
+int lastUploadYear = -1;
+int lastUploadDay = -1;
+int lastUploadHour = -1;
+int lastUploadMinute = -1;
+
+
+// =====================================================
+// SHTC3 Command
+// =====================================================
+
+bool sendSHTC3Command(uint16_t cmd)
+{
+  Wire.beginTransmission(
+    SHTC3_ADDR
+  );
+
+  Wire.write(
+    cmd >> 8
+  );
+
+  Wire.write(
+    cmd & 0xFF
+  );
+
+  return (
+    Wire.endTransmission() == 0
+  );
+}
+
+
+// =====================================================
+// SHTC3 CRC8
+// =====================================================
+
+uint8_t shtCRC8(
+  const uint8_t* data,
+  int len
+)
+{
+  uint8_t crc = 0xFF;
+
+  for (int i = 0; i < len; i++)
+  {
+    crc ^= data[i];
+
+    for (int bit = 0;
+         bit < 8;
+         bit++)
+    {
+      if (crc & 0x80)
+      {
+        crc =
+          (crc << 1) ^ 0x31;
+      }
+      else
+      {
+        crc <<= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+
+// =====================================================
+// 讀取 SHTC3
+// =====================================================
+
+bool readSHTC3(
+  float& temperature,
+  float& humidity
+)
+{
+  // Wake up
+  if (
+    !sendSHTC3Command(0x3517)
+  )
+  {
+    return false;
+  }
+
+  delay(1);
+
+
+  // Normal power
+  // Temperature first
+  // Clock stretching disabled
+  if (
+    !sendSHTC3Command(0x7866)
+  )
+  {
+    return false;
+  }
+
+  delay(15);
+
+
+  uint8_t count =
+    Wire.requestFrom(
+      (uint8_t)SHTC3_ADDR,
+      (uint8_t)6
+    );
+
+
+  if (count != 6)
+  {
+    return false;
+  }
+
+
+  uint8_t data[6];
+
+  for (int i = 0; i < 6; i++)
+  {
+    data[i] = Wire.read();
+  }
+
+
+  // CRC
+  if (
+    shtCRC8(data, 2) !=
+    data[2]
+  )
+  {
+    Serial.println(
+      "Temperature CRC ERROR"
+    );
+
+    return false;
+  }
+
+
+  if (
+    shtCRC8(&data[3], 2) !=
+    data[5]
+  )
+  {
+    Serial.println(
+      "Humidity CRC ERROR"
+    );
+
+    return false;
+  }
+
+
+  uint16_t rawTemperature =
+    ((uint16_t)data[0] << 8) |
+    data[1];
+
+
+  uint16_t rawHumidity =
+    ((uint16_t)data[3] << 8) |
+    data[4];
+
+
+  temperature =
+    -45.0 +
+    175.0 *
+    ((float)rawTemperature /
+     65535.0);
+
+
+  humidity =
+    100.0 *
+    ((float)rawHumidity /
+     65535.0);
+
+
+  // Sleep
+  sendSHTC3Command(
+    0xB098
+  );
+
+
+  return true;
+}
+
+
+// =====================================================
+// WiFi Event
+// =====================================================
+
+void WiFiEvent(
+  WiFiEvent_t event,
+  WiFiEventInfo_t info
+)
+{
+  switch (event)
+  {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+
+      Serial.println(
+        "[WiFi] Connected"
+      );
+
+      break;
+
+
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+
+      Serial.print(
+        "[WiFi] IP: "
+      );
+
+      Serial.println(
+        WiFi.localIP()
+      );
+
+      break;
+
+
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+
+      Serial.print(
+        "[WiFi] Disconnected, reason="
+      );
+
+      Serial.println(
+        info.wifi_sta_disconnected.reason
+      );
+
+      break;
+
+
+    default:
+      break;
+  }
+}
+
+
+// =====================================================
+// 首次啟動 WiFi
+//
+// 只呼叫一次 WiFi.begin()
+// =====================================================
+
+void startWiFi()
+{
+  Serial.println();
+
+  Serial.print(
+    "Connecting WiFi: "
+  );
+
+  Serial.println(
+    WIFI_SSID
+  );
+
+
+  WiFi.mode(
+    WIFI_STA
+  );
+
+
+  WiFi.setAutoReconnect(
+    false
+  );
+
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+
+  lastWiFiRetry =
+    millis();
+}
+
+
+// =====================================================
+// WiFi reconnect
+//
+// 不再呼叫 WiFi.begin()
+// =====================================================
+
+void handleWiFiReconnect()
+{
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    return;
+  }
+
+
+  if (
+    millis() - lastWiFiRetry <
+    WIFI_RETRY_INTERVAL
+  )
+  {
+    return;
+  }
+
+
+  lastWiFiRetry =
+    millis();
+
+
+  Serial.println(
+    "[WiFi] Retry connection..."
+  );
+
+
+  WiFi.reconnect();
+}
+
+
+// =====================================================
+// NTP
+// =====================================================
+
+bool syncTime()
+{
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  )
+  {
+    return false;
+  }
+
+
+  Serial.println(
+    "Syncing NTP..."
+  );
+
+
+  configTime(
+    GMT_OFFSET_SEC,
+    DAYLIGHT_OFFSET_SEC,
+    NTP_SERVER1,
+    NTP_SERVER2
+  );
+
+
+  struct tm timeinfo;
+
+
+  if (
+    !getLocalTime(
+      &timeinfo,
+      15000
+    )
+  )
+  {
+    Serial.println(
+      "NTP Sync FAILED"
+    );
+
+    return false;
+  }
+
+
+  Serial.print(
+    "NTP OK: "
+  );
+
+
+  Serial.println(
+    &timeinfo,
+    "%Y-%m-%d %H:%M:%S"
+  );
+
+
+  timeSynced = true;
+
+
+  return true;
+}
+
+
+// =====================================================
+// 日期
+//
+// YYYY-MM-DD
+// =====================================================
+
+String getDateString()
+{
+  struct tm timeinfo;
+
+
+  if (
+    !getLocalTime(
+      &timeinfo,
+      50
+    )
+  )
+  {
+    return "";
+  }
+
+
+  char buffer[11];
+
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%Y-%m-%d",
+    &timeinfo
+  );
+
+
+  return String(buffer);
+}
+
+
+// =====================================================
+// 時間
+//
+// HH:MM:SS
+// =====================================================
+
+String getTimeString()
+{
+  struct tm timeinfo;
+
+
+  if (
+    !getLocalTime(
+      &timeinfo,
+      50
+    )
+  )
+  {
+    return "--:--:--";
+  }
+
+
+  char buffer[9];
+
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%H:%M:%S",
+    &timeinfo
+  );
+
+
+  return String(buffer);
+}
+
+
+// =====================================================
+// 完整日期時間
+// =====================================================
+
+String getDateTimeString()
+{
+  struct tm timeinfo;
+
+
+  if (
+    !getLocalTime(
+      &timeinfo,
+      50
+    )
+  )
+  {
+    return "TIME_ERROR";
+  }
+
+
+  char buffer[20];
+
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%Y-%m-%d %H:%M:%S",
+    &timeinfo
+  );
+
+
+  return String(buffer);
+}
+
+
+// =====================================================
+// OLED
+// =====================================================
+
+void updateOLED()
+{
+  u8g2.clearBuffer();
+
+
+  u8g2.drawFrame(
+    0,
+    0,
+    72,
+    40
+  );
+
+
+  // ===================================================
+  // 第一行：時間
+  // ===================================================
+
+  u8g2.setFont(
+    u8g2_font_6x10_tf
+  );
+
+
+  String timeText =
+    getTimeString();
+
+
+  int width =
+    u8g2.getStrWidth(
+      timeText.c_str()
+    );
+
+
+  int x =
+    (72 - width) / 2;
+
+
+  u8g2.drawStr(
+    x,
+    11,
+    timeText.c_str()
+  );
+
+
+  // ===================================================
+  // 第二行：溫度
+  // ===================================================
+
+  u8g2.setCursor(
+    4,
+    23
+  );
+
+
+  u8g2.print(
+    "T:"
+  );
+
+
+  if (sensorDataValid)
+  {
+    u8g2.print(
+      latestTemperature,
+      1
+    );
+
+    u8g2.print(
+      "C"
+    );
+  }
+  else
+  {
+    u8g2.print(
+      "ERR"
+    );
+  }
+
+
+  // ===================================================
+  // 第三行：濕度
+  // ===================================================
+
+  u8g2.setCursor(
+    4,
+    35
+  );
+
+
+  u8g2.print(
+    "H:"
+  );
+
+
+  if (sensorDataValid)
+  {
+    u8g2.print(
+      latestHumidity,
+      1
+    );
+
+    u8g2.print(
+      "%"
+    );
+  }
+  else
+  {
+    u8g2.print(
+      "ERR"
+    );
+  }
+
+
+  u8g2.sendBuffer();
+}
+
+
+// =====================================================
+// Base64 Decode
+// =====================================================
+
+String base64Decode(
+  String input
+)
+{
+  input.replace(
+    "\n",
+    ""
+  );
+
+  input.replace(
+    "\r",
+    ""
+  );
+
+
+  size_t outputLength = 0;
+
+
+  size_t bufferLength =
+    input.length() *
+    3 / 4 +
+    16;
+
+
+  unsigned char* output =
+    new unsigned char[
+      bufferLength
+    ];
+
+
+  if (!output)
+  {
+    return "";
+  }
+
+
+  int result =
+    mbedtls_base64_decode(
+      output,
+      bufferLength,
+      &outputLength,
+      (const unsigned char*)
+        input.c_str(),
+      input.length()
+    );
+
+
+  if (result != 0)
+  {
+    delete[] output;
+
+    return "";
+  }
+
+
+  String decoded;
+
+
+  decoded.reserve(
+    outputLength + 1
+  );
+
+
+  for (
+    size_t i = 0;
+    i < outputLength;
+    i++
+  )
+  {
+    decoded +=
+      (char)output[i];
+  }
+
+
+  delete[] output;
+
+
+  return decoded;
+}
+
+
+// =====================================================
+// Base64 Encode
+// =====================================================
+
+String base64Encode(
+  const String& input
+)
+{
+  size_t outputLength = 0;
+
+
+  size_t bufferLength =
+    4 *
+    ((input.length() + 2) / 3)
+    + 16;
+
+
+  unsigned char* output =
+    new unsigned char[
+      bufferLength
+    ];
+
+
+  if (!output)
+  {
+    return "";
+  }
+
+
+  int result =
+    mbedtls_base64_encode(
+      output,
+      bufferLength,
+      &outputLength,
+      (const unsigned char*)
+        input.c_str(),
+      input.length()
+    );
+
+
+  if (result != 0)
+  {
+    delete[] output;
+
+    return "";
+  }
+
+
+  output[
+    outputLength
+  ] = '\0';
+
+
+  String encoded =
+    String(
+      (char*)output
+    );
+
+
+  delete[] output;
+
+
+  return encoded;
+}
+
+
+// =====================================================
+// GitHub API URL
+//
+// A_YYYY-MM-DD.json
+// =====================================================
+
+String getGitHubAPI()
+{
+  String date =
+    getDateString();
+
+
+  if (
+    date.length() == 0
+  )
+  {
+    return "";
+  }
+
+
+  String url =
+    "https://api.github.com/repos/";
+
+  url +=
+    GITHUB_OWNER;
+
+  url +=
+    "/";
+
+  url +=
+    GITHUB_REPO;
+
+  url +=
+    "/contents/A_";
+
+  url +=
+    date;
+
+  url +=
+    ".json";
+
+
+  return url;
+}
+
+
+// =====================================================
+// GitHub GET
+// =====================================================
+
+bool getGitHubFile(
+  String& content,
+  String& sha,
+  bool& fileExists
+)
+{
+  String apiURL =
+    getGitHubAPI();
+
+
+  if (
+    apiURL.length() == 0
+  )
+  {
+    return false;
+  }
+
+
+  String url =
+    apiURL +
+    "?ref=" +
+    GITHUB_BRANCH;
+
+
+  WiFiClientSecure client;
+
+  client.setInsecure();
+
+
+  HTTPClient https;
+
+
+  if (
+    !https.begin(
+      client,
+      url
+    )
+  )
+  {
+    return false;
+  }
+
+
+  https.addHeader(
+    "Authorization",
+    "Bearer " +
+    String(GITHUB_TOKEN)
+  );
+
+
+  https.addHeader(
+    "Accept",
+    "application/vnd.github+json"
+  );
+
+
+  https.addHeader(
+    "X-GitHub-Api-Version",
+    "2022-11-28"
+  );
+
+
+  https.addHeader(
+    "User-Agent",
+    "ESP32-C3-SHTC3"
+  );
+
+
+  int httpCode =
+    https.GET();
+
+
+  String response =
+    https.getString();
+
+
+  https.end();
+
+
+  Serial.print(
+    "GitHub GET: "
+  );
+
+  Serial.println(
+    httpCode
+  );
+
+
+  // ===================================================
+  // 404 = 今天的檔案不存在
+  // ===================================================
+
+  if (httpCode == 404)
+  {
+    content =
+      "[]";
+
+    sha =
+      "";
+
+    fileExists =
+      false;
+
+
+    return true;
+  }
+
+
+  if (
+    httpCode != 200
+  )
+  {
+    Serial.println(
+      response
+    );
+
+    return false;
+  }
+
+
+  JsonDocument doc;
+
+
+  if (
+    deserializeJson(
+      doc,
+      response
+    )
+  )
+  {
+    return false;
+  }
+
+
+  sha =
+    doc["sha"].as<String>();
+
+
+  String encoded =
+    doc["content"].as<String>();
+
+
+  content =
+    base64Decode(
+      encoded
+    );
+
+
+  fileExists =
+    true;
+
+
+  return true;
+}
+
+
+// =====================================================
+// GitHub Upload
+// =====================================================
+
+bool uploadToGitHub()
+{
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  )
+  {
+    Serial.println(
+      "GitHub skipped: WiFi offline"
+    );
+
+    return false;
+  }
+
+
+  if (
+    !sensorDataValid ||
+    !timeSynced
+  )
+  {
+    return false;
+  }
+
+
+  // ===================================================
+  // 取得現有內容
+  // ===================================================
+
+  String oldContent;
+
+  String sha;
+
+  bool fileExists =
+    false;
+
+
+  if (
+    !getGitHubFile(
+      oldContent,
+      sha,
+      fileExists
+    )
+  )
+  {
+    return false;
+  }
+
+
+  // ===================================================
+  // Parse existing JSON
+  // ===================================================
+
+  JsonDocument dataDoc;
+
+
+  if (
+    deserializeJson(
+      dataDoc,
+      oldContent
+    )
+  )
+  {
+    return false;
+  }
+
+
+  if (
+    !dataDoc.is<JsonArray>()
+  )
+  {
+    return false;
+  }
+
+
+  JsonArray array =
+    dataDoc.as<JsonArray>();
+
+
+  // ===================================================
+  // 加入一筆
+  // ===================================================
+
+  JsonObject record =
+    array.add<JsonObject>();
+
+
+  record["datetime"] =
+    getDateTimeString();
+
+
+  record["temperature_c"] =
+    round(
+      latestTemperature *
+      100.0
+    ) /
+    100.0;
+
+
+  record["humidity_rh"] =
+    round(
+      latestHumidity *
+      100.0
+    ) /
+    100.0;
+
+
+  record["rssi_dbm"] =
+    WiFi.RSSI();
+
+
+  // ===================================================
+  // Serialize
+  // ===================================================
+
+  String newContent;
+
+
+  serializeJsonPretty(
+    dataDoc,
+    newContent
+  );
+
+
+  String encoded =
+    base64Encode(
+      newContent
+    );
+
+
+  if (
+    encoded.length() == 0
+  )
+  {
+    return false;
+  }
+
+
+  // ===================================================
+  // GitHub request
+  // ===================================================
+
+  JsonDocument requestDoc;
+
+
+  requestDoc["message"] =
+    "Add SHTC3 measurement";
+
+
+  requestDoc["content"] =
+    encoded;
+
+
+  requestDoc["branch"] =
+    GITHUB_BRANCH;
+
+
+  if (fileExists)
+  {
+    requestDoc["sha"] =
+      sha;
+  }
+
+
+  String requestBody;
+
+
+  serializeJson(
+    requestDoc,
+    requestBody
+  );
+
+
+  // ===================================================
+  // PUT
+  // ===================================================
+
+  WiFiClientSecure client;
+
+  client.setInsecure();
+
+
+  HTTPClient https;
+
+
+  if (
+    !https.begin(
+      client,
+      getGitHubAPI()
+    )
+  )
+  {
+    return false;
+  }
+
+
+  https.addHeader(
+    "Authorization",
+    "Bearer " +
+    String(GITHUB_TOKEN)
+  );
+
+
+  https.addHeader(
+    "Accept",
+    "application/vnd.github+json"
+  );
+
+
+  https.addHeader(
+    "X-GitHub-Api-Version",
+    "2022-11-28"
+  );
+
+
+  https.addHeader(
+    "User-Agent",
+    "ESP32-C3-SHTC3"
+  );
+
+
+  https.addHeader(
+    "Content-Type",
+    "application/json"
+  );
+
+
+  int httpCode =
+    https.PUT(
+      requestBody
+    );
+
+
+  String response =
+    https.getString();
+
+
+  https.end();
+
+
+  Serial.print(
+    "GitHub PUT: "
+  );
+
+  Serial.println(
+    httpCode
+  );
+
+
+  if (
+    httpCode == 200 ||
+    httpCode == 201
+  )
+  {
+    Serial.println(
+      "GitHub upload SUCCESS"
+    );
+
+    return true;
+  }
+
+
+  Serial.println(
+    response
+  );
+
+
+  return false;
+}
+
+
+// =====================================================
+// 每10分鐘上傳一次
+//
+// 00 / 10 / 20 / 30 / 40 / 50
+// =====================================================
+
+void checkScheduledUpload()
+{
+  if (
+    !timeSynced ||
+    WiFi.status() !=
+    WL_CONNECTED
+  )
+  {
+    return;
+  }
+
+
+  struct tm timeinfo;
+
+
+  if (
+    !getLocalTime(
+      &timeinfo,
+      50
+    )
+  )
+  {
+    return;
+  }
+
+
+  if (
+    timeinfo.tm_min %
+    10 != 0
+  )
+  {
+    return;
+  }
+
+
+  int year =
+    timeinfo.tm_year;
+
+
+  int day =
+    timeinfo.tm_yday;
+
+
+  int hour =
+    timeinfo.tm_hour;
+
+
+  int minute =
+    timeinfo.tm_min;
+
+
+  // 防止同一分鐘反覆 upload
+  if (
+    year ==
+      lastUploadYear &&
+    day ==
+      lastUploadDay &&
+    hour ==
+      lastUploadHour &&
+    minute ==
+      lastUploadMinute
+  )
+  {
+    return;
+  }
+
+
+  // ===================================================
+  // 先嘗試 upload
+  // ===================================================
+
+  bool success =
+    uploadToGitHub();
+
+
+  // ===================================================
+  // 只有成功才標記完成
+  //
+  // 如果 GitHub 暫時失敗，
+  // 同一分鐘內還能再次嘗試
+  // ===================================================
+
+  if (success)
+  {
+    lastUploadYear =
+      year;
+
+    lastUploadDay =
+      day;
+
+    lastUploadHour =
+      hour;
+
+    lastUploadMinute =
+      minute;
+  }
+}
+
+
+// =====================================================
+// Setup
+// =====================================================
+
+void setup()
+{
+  Serial.begin(
+    115200
+  );
+
+
+  delay(
+    1000
+  );
+
+
+  // ===================================================
+  // OLED + SHTC3 共用 I2C
+  // ===================================================
+
+  Wire.begin(
+    SDA_PIN,
+    SCL_PIN
+  );
+
+
+  Wire.setClock(
+    100000
+  );
+
+
+  // ===================================================
+  // OLED
+  // ===================================================
+
+  u8g2.begin();
+
+
+  u8g2.clearBuffer();
+
+
+  u8g2.setFont(
+    u8g2_font_6x10_tf
+  );
+
+
+  u8g2.drawStr(
+    6,
+    15,
+    "ESP32-C3"
+  );
+
+
+  u8g2.drawStr(
+    8,
+    29,
+    "SHTC3"
+  );
+
+
+  u8g2.sendBuffer();
+
+
+  // ===================================================
+  // WiFi Event
+  // ===================================================
+
+  WiFi.onEvent(
+    WiFiEvent
+  );
+
+
+  // ===================================================
+  // WiFi
+  // ===================================================
+
+  startWiFi();
+
+
+  // 最多等20秒
+  unsigned long start =
+    millis();
+
+
+  while (
+    WiFi.status() !=
+      WL_CONNECTED &&
+    millis() - start <
+      20000
+  )
+  {
+    delay(
+      100
+    );
+  }
+
+
+  // ===================================================
+  // NTP
+  // ===================================================
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    syncTime();
+  }
+
+
+  // ===================================================
+  // 第一次 SHTC3
+  // ===================================================
+
+  if (
+    readSHTC3(
+      latestTemperature,
+      latestHumidity
+    )
+  )
+  {
+    sensorDataValid =
+      true;
+  }
+
+
+  updateOLED();
+
+
+  lastSensorTime =
+    millis();
+}
+
+
+// =====================================================
+// Loop
+// =====================================================
+
+void loop()
+{
+  // ===================================================
+  // WiFi reconnect
+  // ===================================================
+
+  handleWiFiReconnect();
+
+
+  // ===================================================
+  // 如果開機時 NTP 沒成功，
+  // WiFi 後來恢復後再同步一次
+  // ===================================================
+
+  static unsigned long
+    lastNTPTry = 0;
+
+
+  if (
+    !timeSynced &&
+    WiFi.status() ==
+      WL_CONNECTED &&
+    millis() -
+      lastNTPTry >
+      30000
+  )
+  {
+    lastNTPTry =
+      millis();
+
+    syncTime();
+  }
+
+
+  // ===================================================
+  // 每秒 SHTC3 + OLED
+  // ===================================================
+
+  if (
+    millis() -
+      lastSensorTime >=
+    SENSOR_INTERVAL
+  )
+  {
+    lastSensorTime =
+      millis();
+
+
+    float temperature;
+
+    float humidity;
+
+
+    if (
+      readSHTC3(
+        temperature,
+        humidity
+      )
+    )
+    {
+      latestTemperature =
+        temperature;
+
+      latestHumidity =
+        humidity;
+
+      sensorDataValid =
+        true;
+
+
+      Serial.print(
+        getDateTimeString()
+      );
+
+
+      Serial.print(
+        " | T="
+      );
+
+
+      Serial.print(
+        latestTemperature,
+        2
+      );
+
+
+      Serial.print(
+        " C | RH="
+      );
+
+
+      Serial.print(
+        latestHumidity,
+        2
+      );
+
+
+      Serial.println(
+        " %"
+      );
+    }
+    else
+    {
+      sensorDataValid =
+        false;
+
+
+      Serial.println(
+        "SHTC3 READ ERROR"
+      );
+    }
+
+
+    updateOLED();
+  }
+
+
+  // ===================================================
+  // GitHub 10分鐘排程
+  // ===================================================
+
+  checkScheduledUpload();
+
+
+  delay(
+    20
+  );
+}
