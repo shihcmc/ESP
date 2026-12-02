@@ -12,35 +12,31 @@
 
 
 // =====================================================
-// 使用者設定
+// WiFi
 // =====================================================
 
-const char* WIFI_SSID =
-  "RichAge_A5";
-
-const char* WIFI_PASSWORD =
-  "你的WiFi密碼";
+const char* WIFI_SSID = "RichAge_A5";
+const char* WIFI_PASSWORD = "你的WiFi密碼";
 
 
-// GitHub Fine-grained PAT
-const char* GITHUB_TOKEN =
-  "github_pat_你的Token";
+// =====================================================
+// GitHub
+// =====================================================
 
+const char* GITHUB_TOKEN = "github_pat_你的Token";
 
-// GitHub Repository
-const char* GITHUB_OWNER =
-  "shihcmc";
-
-const char* GITHUB_REPO =
-  "eps32-HT-data";
-
-const char* GITHUB_BRANCH =
-  "main";
+const char* GITHUB_OWNER = "shihcmc";
+const char* GITHUB_REPO = "eps32-HT-data";
+const char* GITHUB_BRANCH = "main";
 
 
 // =====================================================
 // I2C
+//
 // OLED + SHTC3 共用
+//
+// SDA = GPIO5
+// SCL = GPIO6
 // =====================================================
 
 #define SDA_PIN 5
@@ -66,60 +62,39 @@ U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(
 // 台灣 UTC+8
 // =====================================================
 
-const char* NTP_SERVER1 =
-  "pool.ntp.org";
+const char* NTP_SERVER1 = "pool.ntp.org";
+const char* NTP_SERVER2 = "time.google.com";
 
-const char* NTP_SERVER2 =
-  "time.google.com";
-
-const long GMT_OFFSET_SEC =
-  8 * 3600;
-
-const int DAYLIGHT_OFFSET_SEC =
-  0;
+const long GMT_OFFSET_SEC = 8 * 3600;
+const int DAYLIGHT_OFFSET_SEC = 0;
 
 
 // =====================================================
-// 時間週期
+// 量測與 WiFi interval
 // =====================================================
 
-const unsigned long SENSOR_INTERVAL =
-  1000;
+// 每 1 秒讀取 SHTC3
+const unsigned long READ_INTERVAL = 1000;
 
-const unsigned long WIFI_RETRY_INTERVAL =
-  30000;
+// WiFi 掉線30秒才 reconnect
+const unsigned long WIFI_RETRY_INTERVAL = 30000;
 
-const unsigned long NTP_RETRY_INTERVAL =
-  30000;
-
-
-unsigned long lastSensorTime = 0;
-
+unsigned long lastReadTime = 0;
 unsigned long lastWiFiRetry = 0;
 
-unsigned long lastNTPTry = 0;
-
 
 // =====================================================
-// SHTC3 最新資料
+// 最新 SHTC3 資料
 // =====================================================
 
 float latestTemperature = 0.0;
-
 float latestHumidity = 0.0;
 
-bool sensorDataValid = false;
+bool sensorValid = false;
 
 
 // =====================================================
-// NTP
-// =====================================================
-
-bool timeSynced = false;
-
-
-// =====================================================
-// GitHub Upload 防重複
+// 防止每10分鐘重複上傳
 // =====================================================
 
 int lastUploadYear = -1;
@@ -134,26 +109,17 @@ int lastUploadMinute = -1;
 
 bool sendSHTC3Command(uint16_t cmd)
 {
-  Wire.beginTransmission(
-    SHTC3_ADDR
-  );
+  Wire.beginTransmission(SHTC3_ADDR);
 
-  Wire.write(
-    cmd >> 8
-  );
+  Wire.write(cmd >> 8);
+  Wire.write(cmd & 0xFF);
 
-  Wire.write(
-    cmd & 0xFF
-  );
-
-  return (
-    Wire.endTransmission() == 0
-  );
+  return Wire.endTransmission() == 0;
 }
 
 
 // =====================================================
-// CRC8
+// SHTC3 CRC-8
 // =====================================================
 
 uint8_t shtCRC8(
@@ -163,11 +129,9 @@ uint8_t shtCRC8(
 {
   uint8_t crc = 0xFF;
 
-
   for (int i = 0; i < len; i++)
   {
     crc ^= data[i];
-
 
     for (int bit = 0; bit < 8; bit++)
     {
@@ -183,7 +147,6 @@ uint8_t shtCRC8(
     }
   }
 
-
   return crc;
 }
 
@@ -198,15 +161,10 @@ bool readSHTC3(
 )
 {
   // Wake Up
-  if (
-    !sendSHTC3Command(
-      0x3517
-    )
-  )
+  if (!sendSHTC3Command(0x3517))
   {
     return false;
   }
-
 
   delay(1);
 
@@ -214,15 +172,10 @@ bool readSHTC3(
   // Normal power
   // Temperature first
   // Clock stretch disabled
-  if (
-    !sendSHTC3Command(
-      0x7866
-    )
-  )
+  if (!sendSHTC3Command(0x7866))
   {
     return false;
   }
-
 
   delay(15);
 
@@ -242,21 +195,16 @@ bool readSHTC3(
 
   uint8_t data[6];
 
-
   for (int i = 0; i < 6; i++)
   {
-    data[i] =
-      Wire.read();
+    data[i] = Wire.read();
   }
 
 
-  // CRC
+  // CRC Temperature
   if (
-    shtCRC8(
-      data,
-      2
-    )
-    != data[2]
+    shtCRC8(data, 2) !=
+    data[2]
   )
   {
     Serial.println(
@@ -267,12 +215,10 @@ bool readSHTC3(
   }
 
 
+  // CRC Humidity
   if (
-    shtCRC8(
-      &data[3],
-      2
-    )
-    != data[5]
+    shtCRC8(&data[3], 2) !=
+    data[5]
   )
   {
     Serial.println(
@@ -284,32 +230,28 @@ bool readSHTC3(
 
 
   uint16_t rawTemperature =
-    ((uint16_t)data[0] << 8)
-    | data[1];
+    ((uint16_t)data[0] << 8) |
+    data[1];
 
 
   uint16_t rawHumidity =
-    ((uint16_t)data[3] << 8)
-    | data[4];
+    ((uint16_t)data[3] << 8) |
+    data[4];
 
 
   temperature =
     -45.0 +
     175.0 *
-    ((float)rawTemperature /
-     65535.0);
+    ((float)rawTemperature / 65535.0);
 
 
   humidity =
     100.0 *
-    ((float)rawHumidity /
-     65535.0);
+    ((float)rawHumidity / 65535.0);
 
 
   // Sleep
-  sendSHTC3Command(
-    0xB098
-  );
+  sendSHTC3Command(0xB098);
 
 
   return true;
@@ -318,6 +260,8 @@ bool readSHTC3(
 
 // =====================================================
 // WiFi Event
+//
+// 保留你成功程式的邏輯
 // =====================================================
 
 void WiFiEvent(
@@ -330,7 +274,7 @@ void WiFiEvent(
     case ARDUINO_EVENT_WIFI_STA_CONNECTED:
 
       Serial.println(
-        "[WiFi] AP CONNECTED"
+        "[WiFi] Connected to AP"
       );
 
       break;
@@ -339,7 +283,7 @@ void WiFiEvent(
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
 
       Serial.print(
-        "[WiFi] GOT IP: "
+        "[WiFi] IP: "
       );
 
       Serial.println(
@@ -352,7 +296,7 @@ void WiFiEvent(
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
 
       Serial.print(
-        "[WiFi] DISCONNECTED, reason = "
+        "[WiFi] Disconnected, reason = "
       );
 
       Serial.println(
@@ -363,20 +307,25 @@ void WiFiEvent(
 
 
     default:
-
       break;
   }
 }
 
 
 // =====================================================
-// 啟動 WiFi
+// WiFi Connection
 //
-// 只在 setup 呼叫一次 begin()
+// 完全沿用成功版本
 // =====================================================
 
-void startWiFi()
+void connectWiFi()
 {
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    return;
+  }
+
+
   Serial.println();
 
   Serial.print(
@@ -388,18 +337,8 @@ void startWiFi()
   );
 
 
-  WiFi.mode(
-    WIFI_STA
-  );
+  WiFi.mode(WIFI_STA);
 
-
-  delay(
-    500
-  );
-
-
-  // 不額外更改 AutoReconnect 設定
-  // 保持先前成功測試方式
 
   WiFi.begin(
     WIFI_SSID,
@@ -410,53 +349,6 @@ void startWiFi()
   Serial.println(
     "WiFi.begin() started"
   );
-
-
-  lastWiFiRetry =
-    millis();
-}
-
-
-// =====================================================
-// WiFi 掉線重試
-//
-// 每30秒
-// 不再 WiFi.begin()
-// =====================================================
-
-void handleWiFiReconnect()
-{
-  if (
-    WiFi.status() ==
-    WL_CONNECTED
-  )
-  {
-    return;
-  }
-
-
-  if (
-    millis() -
-    lastWiFiRetry <
-    WIFI_RETRY_INTERVAL
-  )
-  {
-    return;
-  }
-
-
-  lastWiFiRetry =
-    millis();
-
-
-  Serial.println();
-
-  Serial.println(
-    "[WiFi] 30 sec reconnect..."
-  );
-
-
-  WiFi.reconnect();
 }
 
 
@@ -501,7 +393,7 @@ bool syncTime()
   )
   {
     Serial.println(
-      "NTP Sync FAILED"
+      "NTP sync FAILED"
     );
 
     return false;
@@ -509,7 +401,7 @@ bool syncTime()
 
 
   Serial.print(
-    "NTP OK: "
+    "NTP time: "
   );
 
 
@@ -519,120 +411,22 @@ bool syncTime()
   );
 
 
-  timeSynced =
-    true;
-
-
   return true;
-}
-
-
-// =====================================================
-// Uptime Time
-//
-// HH:MM:SS
-// =====================================================
-
-String getUptimeString()
-{
-  unsigned long totalSeconds =
-    millis() / 1000;
-
-
-  unsigned long hours =
-    (totalSeconds / 3600)
-    % 24;
-
-
-  unsigned long minutes =
-    (totalSeconds / 60)
-    % 60;
-
-
-  unsigned long seconds =
-    totalSeconds % 60;
-
-
-  char buffer[9];
-
-
-  snprintf(
-    buffer,
-    sizeof(buffer),
-    "%02lu:%02lu:%02lu",
-    hours,
-    minutes,
-    seconds
-  );
-
-
-  return String(buffer);
-}
-
-
-// =====================================================
-// Time
-//
-// NTP成功 -> 真實時間
-//
-// 未成功 -> 開機時間
-// =====================================================
-
-String getTimeString()
-{
-  struct tm timeinfo;
-
-
-  if (
-    timeSynced &&
-    getLocalTime(
-      &timeinfo,
-      50
-    )
-  )
-  {
-    char buffer[9];
-
-
-    strftime(
-      buffer,
-      sizeof(buffer),
-      "%H:%M:%S",
-      &timeinfo
-    );
-
-
-    return String(buffer);
-  }
-
-
-  return getUptimeString();
 }
 
 
 // =====================================================
 // Date
 //
-// GitHub 只能在 timeSynced 後使用
+// YYYY-MM-DD
 // =====================================================
 
 String getDateString()
 {
-  if (!timeSynced)
-  {
-    return "";
-  }
-
-
   struct tm timeinfo;
 
 
-  if (
-    !getLocalTime(
-      &timeinfo,
-      50
-    )
-  )
+  if (!getLocalTime(&timeinfo))
   {
     return "";
   }
@@ -654,7 +448,39 @@ String getDateString()
 
 
 // =====================================================
-// 完整日期時間
+// Time
+//
+// HH:MM:SS
+// =====================================================
+
+String getTimeString()
+{
+  struct tm timeinfo;
+
+
+  if (!getLocalTime(&timeinfo))
+  {
+    return "--:--:--";
+  }
+
+
+  char buffer[9];
+
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%H:%M:%S",
+    &timeinfo
+  );
+
+
+  return String(buffer);
+}
+
+
+// =====================================================
+// DateTime
 // =====================================================
 
 String getDateTimeString()
@@ -662,37 +488,33 @@ String getDateTimeString()
   struct tm timeinfo;
 
 
-  if (
-    timeSynced &&
-    getLocalTime(
-      &timeinfo,
-      50
-    )
-  )
+  if (!getLocalTime(&timeinfo))
   {
-    char buffer[20];
-
-
-    strftime(
-      buffer,
-      sizeof(buffer),
-      "%Y-%m-%d %H:%M:%S",
-      &timeinfo
-    );
-
-
-    return String(buffer);
+    return "TIME_NOT_SYNC";
   }
 
 
-  return
-    "UPTIME " +
-    getUptimeString();
+  char buffer[20];
+
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%Y-%m-%d %H:%M:%S",
+    &timeinfo
+  );
+
+
+  return String(buffer);
 }
 
 
 // =====================================================
 // OLED
+//
+// HH:MM:SS
+// T:25.3C
+// H:58.4%
 // =====================================================
 
 void updateOLED()
@@ -708,14 +530,14 @@ void updateOLED()
   );
 
 
-  // ===================================================
-  // Time
-  // ===================================================
-
   u8g2.setFont(
     u8g2_font_6x10_tf
   );
 
+
+  // ===================================================
+  // Time
+  // ===================================================
 
   String timeText =
     getTimeString();
@@ -753,7 +575,7 @@ void updateOLED()
   );
 
 
-  if (sensorDataValid)
+  if (sensorValid)
   {
     u8g2.print(
       latestTemperature,
@@ -787,7 +609,7 @@ void updateOLED()
   );
 
 
-  if (sensorDataValid)
+  if (sensorValid)
   {
     u8g2.print(
       latestHumidity,
@@ -814,30 +636,18 @@ void updateOLED()
 // Base64 Decode
 // =====================================================
 
-String base64Decode(
-  String input
-)
+String base64Decode(String input)
 {
-  input.replace(
-    "\n",
-    ""
-  );
+  input.replace("\n", "");
+  input.replace("\r", "");
 
 
-  input.replace(
-    "\r",
-    ""
-  );
-
-
-  size_t outputLength =
-    0;
+  size_t outputLength = 0;
 
 
   size_t bufferLength =
-    input.length() *
-    3 / 4 +
-    16;
+    (input.length() * 3) /
+    4 + 16;
 
 
   unsigned char* output =
@@ -846,7 +656,7 @@ String base64Decode(
     ];
 
 
-  if (!output)
+  if (output == nullptr)
   {
     return "";
   }
@@ -905,8 +715,7 @@ String base64Encode(
   const String& input
 )
 {
-  size_t outputLength =
-    0;
+  size_t outputLength = 0;
 
 
   size_t bufferLength =
@@ -921,7 +730,7 @@ String base64Encode(
     ];
 
 
-  if (!output)
+  if (output == nullptr)
   {
     return "";
   }
@@ -1020,6 +829,15 @@ bool getGitHubFile(
   bool& fileExists
 )
 {
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  )
+  {
+    return false;
+  }
+
+
   String apiURL =
     getGitHubAPI();
 
@@ -1041,8 +859,6 @@ bool getGitHubFile(
   WiFiClientSecure client;
 
 
-  // 測試方便
-  // 正式環境建議改 CA
   client.setInsecure();
 
 
@@ -1057,7 +873,7 @@ bool getGitHubFile(
   )
   {
     Serial.println(
-      "GitHub HTTPS BEGIN ERROR"
+      "GitHub HTTPS ERROR"
     );
 
     return false;
@@ -1101,7 +917,7 @@ bool getGitHubFile(
 
 
   Serial.print(
-    "GitHub GET = "
+    "GitHub GET: "
   );
 
 
@@ -1111,25 +927,30 @@ bool getGitHubFile(
 
 
   // ===================================================
-  // 新的一天
+  // 今天還沒有檔案
   // ===================================================
 
-  if (
-    httpCode == 404
-  )
+  if (httpCode == 404)
   {
     content =
       "[]";
 
+
     sha =
       "";
+
 
     fileExists =
       false;
 
 
     Serial.println(
-      "New daily JSON"
+      "Daily JSON not found."
+    );
+
+
+    Serial.println(
+      "Will create new file."
     );
 
 
@@ -1162,15 +983,9 @@ bool getGitHubFile(
 
   if (error)
   {
-    Serial.print(
-      "GitHub response JSON ERROR: "
-    );
-
-
     Serial.println(
-      error.c_str()
+      "GitHub JSON parse ERROR"
     );
-
 
     return false;
   }
@@ -1195,7 +1010,7 @@ bool getGitHubFile(
   )
   {
     Serial.println(
-      "Base64 decode ERROR"
+      "GitHub Base64 decode ERROR"
     );
 
 
@@ -1217,24 +1032,44 @@ bool getGitHubFile(
 
 bool uploadToGitHub()
 {
+  if (!sensorValid)
+  {
+    Serial.println(
+      "GitHub skipped: sensor invalid"
+    );
+
+    return false;
+  }
+
+
   if (
     WiFi.status() !=
     WL_CONNECTED
   )
   {
     Serial.println(
-      "GitHub skipped: WiFi OFF"
+      "GitHub skipped: WiFi offline"
     );
-
 
     return false;
   }
 
 
-  if (!timeSynced)
+  String date =
+    getDateString();
+
+
+  String datetime =
+    getDateTimeString();
+
+
+  if (
+    date.length() == 0 ||
+    datetime == "TIME_NOT_SYNC"
+  )
   {
     Serial.println(
-      "GitHub skipped: NTP not ready"
+      "GitHub skipped: NTP unavailable"
     );
 
 
@@ -1242,16 +1077,36 @@ bool uploadToGitHub()
   }
 
 
-  if (!sensorDataValid)
-  {
-    Serial.println(
-      "GitHub skipped: SHTC3 invalid"
-    );
+  Serial.println();
+
+  Serial.println(
+    "================================"
+  );
 
 
-    return false;
-  }
+  Serial.println(
+    "GitHub upload"
+  );
 
+
+  Serial.print(
+    "File: A_"
+  );
+
+
+  Serial.print(
+    date
+  );
+
+
+  Serial.println(
+    ".json"
+  );
+
+
+  // ===================================================
+  // GET existing file
+  // ===================================================
 
   String oldContent;
 
@@ -1274,7 +1129,7 @@ bool uploadToGitHub()
 
 
   // ===================================================
-  // Existing JSON
+  // Parse daily JSON
   // ===================================================
 
   JsonDocument dataDoc;
@@ -1290,7 +1145,7 @@ bool uploadToGitHub()
   if (error)
   {
     Serial.println(
-      "Daily JSON ERROR"
+      "Daily JSON parse ERROR"
     );
 
 
@@ -1311,24 +1166,20 @@ bool uploadToGitHub()
   }
 
 
-  JsonArray array =
+  JsonArray records =
     dataDoc.as<JsonArray>();
 
 
   // ===================================================
-  // New record
+  // Add latest SHTC3 record
   // ===================================================
 
   JsonObject record =
-    array.add<JsonObject>();
-
-
-  String dateTime =
-    getDateTimeString();
+    records.add<JsonObject>();
 
 
   record["datetime"] =
-    dateTime;
+    datetime;
 
 
   record["temperature_c"] =
@@ -1362,6 +1213,10 @@ bool uploadToGitHub()
   );
 
 
+  // ===================================================
+  // Base64
+  // ===================================================
+
   String encoded =
     base64Encode(
       newContent
@@ -1377,7 +1232,7 @@ bool uploadToGitHub()
 
 
   // ===================================================
-  // PUT request body
+  // PUT request
   // ===================================================
 
   JsonDocument requestDoc;
@@ -1431,6 +1286,11 @@ bool uploadToGitHub()
     )
   )
   {
+    Serial.println(
+      "GitHub PUT HTTPS ERROR"
+    );
+
+
     return false;
   }
 
@@ -1480,7 +1340,7 @@ bool uploadToGitHub()
 
 
   Serial.print(
-    "GitHub PUT = "
+    "GitHub PUT: "
   );
 
 
@@ -1505,12 +1365,12 @@ bool uploadToGitHub()
 
 
     Serial.print(
-      dateTime
+      datetime
     );
 
 
     Serial.print(
-      " | "
+      " | Temp: "
     );
 
 
@@ -1521,7 +1381,7 @@ bool uploadToGitHub()
 
 
     Serial.print(
-      " C | "
+      " C | RH: "
     );
 
 
@@ -1532,7 +1392,12 @@ bool uploadToGitHub()
 
 
     Serial.println(
-      " %RH"
+      " %"
+    );
+
+
+    Serial.println(
+      "================================"
     );
 
 
@@ -1555,30 +1420,17 @@ bool uploadToGitHub()
 
 
 // =====================================================
-// 每10分鐘
-//
-// 00 / 10 / 20 / 30 / 40 / 50
+// GitHub 整10分鐘排程
 // =====================================================
 
 void checkScheduledUpload()
 {
-  if (
-    !timeSynced ||
-    WiFi.status() !=
-    WL_CONNECTED
-  )
-  {
-    return;
-  }
-
-
   struct tm timeinfo;
 
 
   if (
     !getLocalTime(
-      &timeinfo,
-      50
+      &timeinfo
     )
   )
   {
@@ -1586,10 +1438,19 @@ void checkScheduledUpload()
   }
 
 
-  // 只允許整10分鐘
+  // 只在：
+  //
+  // 00
+  // 10
+  // 20
+  // 30
+  // 40
+  // 50
+  //
+  // 分執行
+
   if (
-    timeinfo.tm_min %
-    10 != 0
+    (timeinfo.tm_min % 10) != 0
   )
   {
     return;
@@ -1631,21 +1492,31 @@ void checkScheduledUpload()
   Serial.println();
 
   Serial.println(
-    "*** GitHub 10-minute upload ***"
+    "*** 10-minute upload point ***"
   );
 
 
-  // 只有成功才鎖定這一分鐘
-  if (uploadToGitHub())
+  // ===================================================
+  // 只有 SUCCESS 才記錄這個時間點
+  //
+  // 失敗可以在同一分鐘重新嘗試
+  // ===================================================
+
+  if (
+    uploadToGitHub()
+  )
   {
     lastUploadYear =
       year;
 
+
     lastUploadDay =
       day;
 
+
     lastUploadHour =
       hour;
+
 
     lastUploadMinute =
       minute;
@@ -1654,10 +1525,11 @@ void checkScheduledUpload()
 
 
 // =====================================================
-// Sensor + OLED + Serial
+// 每秒讀 SHTC3
+// OLED + Serial
 // =====================================================
 
-void updateSensor()
+void readAndDisplaySHTC3()
 {
   float temperature;
 
@@ -1679,12 +1551,12 @@ void updateSensor()
       humidity;
 
 
-    sensorDataValid =
+    sensorValid =
       true;
   }
   else
   {
-    sensorDataValid =
+    sensorValid =
       false;
   }
 
@@ -1706,7 +1578,7 @@ void updateSensor()
 
 
   if (
-    sensorDataValid
+    sensorValid
   )
   {
     Serial.print(
@@ -1748,13 +1620,14 @@ void updateSensor()
   }
 
 
+  // WiFi
   if (
     WiFi.status() ==
     WL_CONNECTED
   )
   {
     Serial.print(
-      " | WiFi: OK"
+      " | WiFi: CONNECTED"
     );
 
 
@@ -1771,11 +1644,21 @@ void updateSensor()
     Serial.print(
       " dBm"
     );
+
+
+    Serial.print(
+      " | IP: "
+    );
+
+
+    Serial.print(
+      WiFi.localIP()
+    );
   }
   else
   {
     Serial.print(
-      " | WiFi: OFF"
+      " | WiFi: DISCONNECTED"
     );
   }
 
@@ -1796,7 +1679,7 @@ void setup()
 
 
   delay(
-    1000
+    2000
   );
 
 
@@ -1806,13 +1689,16 @@ void setup()
     "================================"
   );
 
-  Serial.println(
-    "ESP32-C3 Mini OLED + SHTC3"
-  );
 
   Serial.println(
-    "Daily GitHub Logger"
+    "ESP32-C3 Mini OLED 0.42"
   );
+
+
+  Serial.println(
+    "SHTC3 Daily Logger"
+  );
+
 
   Serial.println(
     "================================"
@@ -1820,8 +1706,113 @@ void setup()
 
 
   // ===================================================
-  // I2C
-  // OLED + SHTC3
+  // WiFi
+  //
+  // IMPORTANT:
+  // 先完整走你已確認成功的 WiFi 初始化
+  // 再初始化 I2C/OLED
+  // ===================================================
+
+  WiFi.onEvent(
+    WiFiEvent
+  );
+
+
+  connectWiFi();
+
+
+  // ===================================================
+  // 等待 WiFi
+  // 最多30秒
+  // ===================================================
+
+  unsigned long startTime =
+    millis();
+
+
+  Serial.print(
+    "Waiting WiFi"
+  );
+
+
+  while (
+    WiFi.status() !=
+      WL_CONNECTED &&
+    millis() -
+      startTime <
+      30000
+  )
+  {
+    Serial.print(
+      "."
+    );
+
+
+    delay(
+      500
+    );
+  }
+
+
+  Serial.println();
+
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    Serial.println(
+      "WiFi CONNECTED"
+    );
+
+
+    Serial.print(
+      "IP   : "
+    );
+
+
+    Serial.println(
+      WiFi.localIP()
+    );
+
+
+    Serial.print(
+      "RSSI : "
+    );
+
+
+    Serial.print(
+      WiFi.RSSI()
+    );
+
+
+    Serial.println(
+      " dBm"
+    );
+
+
+    // =================================================
+    // NTP
+    // =================================================
+
+    syncTime();
+  }
+  else
+  {
+    Serial.println(
+      "Initial WiFi FAILED"
+    );
+  }
+
+
+  // ===================================================
+  // 現在才初始化 I2C
+  //
+  // SDA = GPIO5
+  // SCL = GPIO6
+  //
+  // 這是與前面失敗版本的重要差異
   // ===================================================
 
   Wire.begin(
@@ -1851,16 +1842,16 @@ void setup()
 
 
   u8g2.drawStr(
-    5,
+    6,
     15,
     "ESP32-C3"
   );
 
 
   u8g2.drawStr(
-    10,
+    7,
     29,
-    "START"
+    "SHTC3"
   );
 
 
@@ -1868,7 +1859,7 @@ void setup()
 
 
   // ===================================================
-  // SHTC3 probe
+  // SHTC3 Probe
   // ===================================================
 
   Wire.beginTransmission(
@@ -1876,7 +1867,7 @@ void setup()
   );
 
 
-  uint8_t sensorResult =
+  uint8_t result =
     Wire.endTransmission();
 
 
@@ -1886,111 +1877,18 @@ void setup()
 
 
   Serial.println(
-    sensorResult
+    result
   );
 
 
   // ===================================================
-  // WiFi Events
+  // 第一次 SHTC3
   // ===================================================
 
-  WiFi.onEvent(
-    WiFiEvent
-  );
+  readAndDisplaySHTC3();
 
 
-  // ===================================================
-  // WiFi
-  //
-  // begin() 只在這裡執行一次
-  // ===================================================
-
-  startWiFi();
-
-
-  // ===================================================
-  // 最多等20秒
-  // ===================================================
-
-  unsigned long start =
-    millis();
-
-
-  while (
-    WiFi.status() !=
-      WL_CONNECTED &&
-    millis() - start <
-      20000
-  )
-  {
-    delay(
-      100
-    );
-  }
-
-
-  if (
-    WiFi.status() ==
-    WL_CONNECTED
-  )
-  {
-    Serial.println(
-      "WiFi CONNECTED"
-    );
-
-
-    Serial.print(
-      "IP: "
-    );
-
-
-    Serial.println(
-      WiFi.localIP()
-    );
-
-
-    Serial.print(
-      "RSSI: "
-    );
-
-
-    Serial.print(
-      WiFi.RSSI()
-    );
-
-
-    Serial.println(
-      " dBm"
-    );
-
-
-    // ===============================================
-    // NTP
-    // ===============================================
-
-    syncTime();
-  }
-  else
-  {
-    Serial.println(
-      "Initial WiFi FAILED"
-    );
-
-
-    Serial.println(
-      "Continue sensor operation..."
-    );
-  }
-
-
-  // ===================================================
-  // 第一筆
-  // ===================================================
-
-  updateSensor();
-
-
-  lastSensorTime =
+  lastReadTime =
     millis();
 
 
@@ -1998,8 +1896,21 @@ void setup()
     millis();
 
 
-  lastNTPTry =
-    millis();
+  Serial.println();
+
+  Serial.println(
+    "System Ready"
+  );
+
+
+  Serial.println(
+    "SHTC3/OLED/Serial : every 1 sec"
+  );
+
+
+  Serial.println(
+    "GitHub : xx:00 / 10 / 20 / 30 / 40 / 50"
+  );
 }
 
 
@@ -2010,63 +1921,74 @@ void setup()
 void loop()
 {
   // ===================================================
-  // WiFi reconnect
-  // ===================================================
-
-  handleWiFiReconnect();
-
-
-  // ===================================================
-  // NTP
-  //
-  // WiFi 後來恢復時，
-  // 每30秒嘗試直到成功
-  // ===================================================
-
-  if (
-    !timeSynced &&
-    WiFi.status() ==
-      WL_CONNECTED &&
-    millis() -
-      lastNTPTry >=
-      NTP_RETRY_INTERVAL
-  )
-  {
-    lastNTPTry =
-      millis();
-
-
-    syncTime();
-  }
-
-
-  // ===================================================
   // 每秒：
-  // Sensor + OLED + Serial
+  // SHTC3 + OLED + Serial
   // ===================================================
 
   if (
     millis() -
-      lastSensorTime >=
-      SENSOR_INTERVAL
+      lastReadTime >=
+      READ_INTERVAL
   )
   {
-    lastSensorTime =
+    lastReadTime =
       millis();
 
 
-    updateSensor();
+    readAndDisplaySHTC3();
   }
 
 
   // ===================================================
-  // GitHub scheduler
+  // WiFi reconnect
+  //
+  // 完全沿用你成功版本
+  //
+  // 不再次 WiFi.begin()
   // ===================================================
 
-  checkScheduledUpload();
+  if (
+    WiFi.status() !=
+      WL_CONNECTED
+  )
+  {
+    if (
+      millis() -
+        lastWiFiRetry >=
+        WIFI_RETRY_INTERVAL
+    )
+    {
+      lastWiFiRetry =
+        millis();
+
+
+      Serial.println();
+
+      Serial.println(
+        "Retry WiFi..."
+      );
+
+
+      WiFi.reconnect();
+    }
+  }
+
+
+  // ===================================================
+  // WiFi 正常時：
+  // 檢查 GitHub
+  // ===================================================
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    checkScheduledUpload();
+  }
 
 
   delay(
-    20
+    100
   );
 }
