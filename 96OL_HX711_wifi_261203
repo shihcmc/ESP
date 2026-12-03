@@ -12,19 +12,19 @@
 
 // ================= 使用者設定區 =================
 const char* WIFI_SSID     = "RichAge_A5";
-const char* WIFI_PASS     = "你的WiFi密碼";      // <--- 請填入 Wi-Fi 密碼
+const char* WIFI_PASS     = "66668888";      // <--- 請填入 Wi-Fi 密碼
 
-const char* GITHUB_TOKEN  = "ghp_你的Token";     // <--- 請填入具備 repo / Contents 權限的 GitHub PAT
+const char* GITHUB_TOKEN  = "";     // <--- 請填入具備 repo / Contents 權限的 GitHub PAT
 const char* GITHUB_OWNER  = "shihcmc";
 const char* GITHUB_REPO   = "eps32-HT-data";
 const char* GITHUB_BRANCH = "main";
 
 // 腳位定義
-#define I2C_SDA       5
-#define I2C_SCL       6
-#define HX711_DT      7
-#define HX711_SCK     8
-#define TRIGGER_PIN   9   // 接 GND 觸發上傳
+#define I2C_SDA       6
+#define I2C_SCL       7
+#define HX711_DT      8
+#define HX711_SCK     9
+#define TRIGGER_PIN   10   // 接 GND 觸發上傳
 
 // HX711 校正參數 (請依實際砝碼校正修改)
 float LOADCELL_SCALE = 420.0f;
