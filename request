@@ -1,7 +1,7 @@
 96OL_HX711_wifi_261203
 esp32 c3，SSD1306 0.96吋 OLED(3.3V/GND/SDA接GPIO 5/SCL接GPIO 6)+hx711(3.3V/GND/DT接GPIO 7/SCK接GPIO 8)。
 每0.1秒輸出結果在螢幕上及Serial並暫存，當GPIO 9=GND時，連上wifi_SSID=RichAge_A5，把暫存數據以當下日期時間為檔名時間加入https://github.com/shihcmc/eps32-HT-data/blob/main/，
-例如 `2026-11-27-162234.json`
+例如 `2026-11-27-162234.json`，加入完成後清空暫存。
 hx711`E+-(紅/黑）A+-(綠/白)
 
 
