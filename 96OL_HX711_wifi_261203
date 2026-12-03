@@ -1,0 +1,345 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+#include <HX711.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include "mbedtls/base64.h"
+#include <vector>
+
+// ================= 使用者設定區 =================
+const char* WIFI_SSID     = "RichAge_A5";
+const char* WIFI_PASS     = "你的WiFi密碼";      // <--- 請填入 Wi-Fi 密碼
+
+const char* GITHUB_TOKEN  = "ghp_你的Token";     // <--- 請填入具備 repo / Contents 權限的 GitHub PAT
+const char* GITHUB_OWNER  = "shihcmc";
+const char* GITHUB_REPO   = "eps32-HT-data";
+const char* GITHUB_BRANCH = "main";
+
+// 腳位定義
+#define I2C_SDA       5
+#define I2C_SCL       6
+#define HX711_DT      7
+#define HX711_SCK     8
+#define TRIGGER_PIN   9   // 接 GND 觸發上傳
+
+// HX711 校正參數 (請依實際砝碼校正修改)
+float LOADCELL_SCALE = 420.0f;
+
+// NTP 時間設定 (台灣 UTC+8)
+const char* NTP_SERVER_1 = "tock.stdtime.gov.tw";
+const char* NTP_SERVER_2 = "time.google.com";
+const char* NTP_SERVER_3 = "pool.ntp.org";
+const long  GMT_OFFSET_SEC = 8 * 3600;
+const int   DAYLIGHT_OFFSET_SEC = 0;
+
+// 排程與重連參數 (毫秒)
+const unsigned long INTERVAL_SAMPLE      = 100;    // 每 0.1 秒取樣、顯示與暫存
+const unsigned long INTERVAL_WIFI_RETRY  = 30000;  // 閒置未連線每 30 秒重試
+const unsigned long WIFI_CONNECT_TIMEOUT = 15000;  // 單次連線逾時 15 秒
+const unsigned long DEBOUNCE_DELAY       = 200;    // 按鍵/跳線防彈跳 (ms)
+const size_t        MAX_BUFFER_SAMPLES   = 6000;   // 暫存上限保護 (約 10 分鐘 @ 10Hz)
+// ================================================
+
+struct SampleRecord {
+  unsigned long ms;
+  long          raw;
+  float         weight;
+};
+
+// 0.96 吋 128x64 SSD1306 硬體 I2C 初始化
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
+HX711 scale;
+
+std::vector<SampleRecord> sampleBuffer;
+
+unsigned long lastSampleTime       = 0;
+unsigned long lastWifiCheck        = 0;
+unsigned long wifiConnectStartTime = 0;
+unsigned long lastTriggerTime      = 0;
+
+bool wifiConnecting = false;
+bool timeSynced     = false;
+bool uploadPending  = false;
+bool isUploading    = false;
+bool lastPinState   = HIGH;
+
+long  currentRaw    = 0;
+float currentWeight = 0.0f;
+
+// ---------------- Base64 編碼輔助函式 ----------------
+String base64Encode(const String& input) {
+  size_t outLen = 0;
+  mbedtls_base64_encode(NULL, 0, &outLen, (const unsigned char*)input.c_str(), input.length());
+  unsigned char* outBuf = (unsigned char*)malloc(outLen + 1);
+  if (!outBuf) return "";
+  mbedtls_base64_encode(outBuf, outLen, &outLen, (const unsigned char*)input.c_str(), input.length());
+  outBuf[outLen] = '\0';
+  String res = String((char*)outBuf);
+  free(outBuf);
+  return res;
+}
+
+// ---------------- 取得時間字串 ----------------
+bool getFileTimestamp(String& fileStamp, String& humanStamp) {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 10)) {
+    return false;
+  }
+  if (timeinfo.tm_year < (2024 - 1900)) {
+    return false;
+  }
+  char fBuf[20], hBuf[24];
+  strftime(fBuf, sizeof(fBuf), "%Y-%m-%d-%H%M%S", &timeinfo);
+  strftime(hBuf, sizeof(hBuf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  fileStamp  = String(fBuf);
+  humanStamp = String(hBuf);
+  return true;
+}
+
+// ---------------- 非阻塞 Wi-Fi 連線管理 ----------------
+void startWifiConnect() {
+  WiFi.disconnect(false, false);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifiConnecting = true;
+  wifiConnectStartTime = millis();
+  lastWifiCheck = millis();
+  Serial.printf("[WiFi] 開始連線至 %s ...\n", WIFI_SSID);
+}
+
+void onWiFiEvent(WiFiEvent_t event) {
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    wifiConnecting = false;
+    timeSynced = false;
+    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC,
+               NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
+    Serial.print("[WiFi] 已取得 IP: ");
+    Serial.println(WiFi.localIP());
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    timeSynced = false;
+  }
+}
+
+void updateWifiAndNtp(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConnecting = false;
+    if (!timeSynced) {
+      String fStamp, hStamp;
+      if (getFileTimestamp(fStamp, hStamp)) {
+        timeSynced = true;
+        Serial.printf("[NTP] 時間同步完成: %s\n", hStamp.c_str());
+      }
+    }
+    return;
+  }
+
+  if (!uploadPending && !wifiConnecting) {
+    return; // 未觸發上傳時保持低干擾，僅在連線中處理逾時
+  }
+
+  if (wifiConnecting) {
+    if (now - wifiConnectStartTime >= WIFI_CONNECT_TIMEOUT) {
+      Serial.println("[WiFi] 單次連線逾時 (15s)，重新嘗試...");
+      startWifiConnect();
+    }
+  } else if (now - lastWifiCheck >= INTERVAL_WIFI_RETRY) {
+    Serial.println("[WiFi] 尚未連線，每 30 秒重試...");
+    startWifiConnect();
+  }
+}
+
+// ---------------- 上傳暫存數據至 GitHub ----------------
+bool uploadBufferToGitHub() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+
+  String fileStamp, humanStamp;
+  if (!getFileTimestamp(fileStamp, humanStamp)) {
+    return false;
+  }
+
+  if (sampleBuffer.empty()) {
+    Serial.println("[GitHub] 暫存區目前無資料，無需上傳");
+    return true;
+  }
+
+  String fileName = fileStamp + ".json";
+  String apiUrl = "https://api.github.com/repos/" + String(GITHUB_OWNER) + "/" +
+                  String(GITHUB_REPO) + "/contents/" + fileName;
+
+  JsonDocument doc;
+  doc["timestamp"] = humanStamp;
+  doc["count"]     = sampleBuffer.size();
+  JsonArray arr    = doc["samples"].to<JsonArray>();
+
+  for (const auto& item : sampleBuffer) {
+    JsonObject obj = arr.add<JsonObject>();
+    obj["ms"]     = item.ms;
+    obj["raw"]    = item.raw;
+    obj["weight"] = round(item.weight * 100.0f) / 100.0f;
+  }
+
+  String jsonStr;
+  serializeJson(doc, jsonStr);
+  String encodedContent = base64Encode(jsonStr);
+
+  JsonDocument putDoc;
+  putDoc["message"] = "Add HX711 batch " + fileName;
+  putDoc["content"] = encodedContent;
+  putDoc["branch"]  = GITHUB_BRANCH;
+
+  String putBody;
+  serializeJson(putDoc, putBody);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  http.begin(client, apiUrl);
+  http.addHeader("Authorization", "Bearer " + String(GITHUB_TOKEN));
+  http.addHeader("User-Agent", "ESP32-C3-HX711");
+  http.addHeader("Accept", "application/vnd.github.v3+json");
+  http.addHeader("Content-Type", "application/json");
+
+  Serial.println("[GitHub] 正在上傳: " + fileName + " (" + String(sampleBuffer.size()) + " 筆)");
+  int httpCode = http.PUT(putBody);
+  bool ok = (httpCode == 200 || httpCode == 201);
+
+  if (ok) {
+    Serial.println("[GitHub] 上傳成功: " + fileName);
+  } else {
+    Serial.printf("[GitHub] 上傳失敗，HTTP Code: %d\n", httpCode);
+    if (httpCode > 0) {
+      Serial.println(http.getString());
+    }
+  }
+
+  http.end();
+  return ok;
+}
+
+// ---------------- OLED 畫面更新 ----------------
+void drawOledScreen() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tr);
+
+  char line1[32], line2[32], line3[32], line4[32];
+  snprintf(line1, sizeof(line1), "W: %.2f g", currentWeight);
+  snprintf(line2, sizeof(line2), "RAW: %ld", currentRaw);
+  snprintf(line3, sizeof(line3), "Buf: %u pts", (unsigned int)sampleBuffer.size());
+
+  if (isUploading) {
+    snprintf(line4, sizeof(line4), "Status: Uploading...");
+  } else if (uploadPending) {
+    snprintf(line4, sizeof(line4), "Status: WiFi/NTP...");
+  } else if (WiFi.status() == WL_CONNECTED) {
+    snprintf(line4, sizeof(line4), "WiFi: OK (G9->GND)");
+  } else {
+    snprintf(line4, sizeof(line4), "G9=GND to Upload");
+  }
+
+  u8g2.drawStr(0, 12, line1);
+  u8g2.drawStr(0, 26, line2);
+  u8g2.drawStr(0, 40, line3);
+  u8g2.drawStr(0, 56, line4);
+  u8g2.sendBuffer();
+}
+
+// ---------------- 初始化 ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(400);
+
+  pinMode(TRIGGER_PIN, INPUT_PULLUP);
+  lastPinState = digitalRead(TRIGGER_PIN);
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  u8g2.begin();
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tr);
+  u8g2.drawStr(0, 20, "Init HX711...");
+  u8g2.sendBuffer();
+
+  scale.begin(HX711_DT, HX711_SCK);
+  scale.set_scale(LOADCELL_SCALE);
+  scale.tare();
+  Serial.println("[HX711] 初始化與歸零完成");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWiFiEvent);
+}
+
+// ---------------- 主迴圈 ----------------
+void loop() {
+  unsigned long now = millis();
+
+  // 1. 偵測 GPIO 9 接 GND 觸發上傳
+  bool pinState = digitalRead(TRIGGER_PIN);
+  if (lastPinState == HIGH && pinState == LOW && (now - lastTriggerTime >= DEBOUNCE_DELAY)) {
+    lastTriggerTime = now;
+    if (!uploadPending && !isUploading) {
+      uploadPending = true;
+      Serial.println("[Trigger] GPIO 9 接 GND，準備連線並上傳暫存資料...");
+      if (WiFi.status() != WL_CONNECTED && !wifiConnecting) {
+        startWifiConnect();
+      } else if (WiFi.status() == WL_CONNECTED && !timeSynced) {
+        configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC,
+                   NTP_SERVER_1, NTP_SERVER_2, NTP_SERVER_3);
+      }
+    }
+  }
+  lastPinState = pinState;
+
+  // 2. 更新 Wi-Fi 與 NTP 狀態
+  updateWifiAndNtp(now);
+
+  // 3. 每 0.1 秒讀取 HX711、輸出螢幕與 Serial 並暫存
+  if (now - lastSampleTime >= INTERVAL_SAMPLE) {
+    lastSampleTime = now;
+
+    if (scale.wait_ready_timeout(20)) {
+      currentRaw    = scale.read();
+      currentWeight = scale.get_units(1);
+
+      if (!isUploading) {
+        if (sampleBuffer.size() >= MAX_BUFFER_SAMPLES) {
+          sampleBuffer.erase(sampleBuffer.begin());
+        }
+        SampleRecord rec;
+        rec.ms     = now;
+        rec.raw    = currentRaw;
+        rec.weight = currentWeight;
+        sampleBuffer.push_back(rec);
+      }
+
+      Serial.printf("[%lu ms] Raw: %ld | Weight: %.2f g | Buf: %u\n",
+                    now, currentRaw, currentWeight, (unsigned int)sampleBuffer.size());
+    } else {
+      Serial.printf("[%lu ms] HX711 忙碌中，跳過本次取樣\n", now);
+    }
+
+    drawOledScreen();
+  }
+
+  // 4. 當觸發且 Wi-Fi 與 NTP 就緒時，執行上傳並清空暫存
+  if (uploadPending && !isUploading && WiFi.status() == WL_CONNECTED && timeSynced) {
+    isUploading = true;
+    drawOledScreen();
+
+    if (uploadBufferToGitHub()) {
+      sampleBuffer.clear();
+      Serial.println("[Buffer] 暫存數據已清空");
+    } else {
+      Serial.println("[Buffer] 上傳未完成，保留暫存數據以便稍後重試");
+    }
+
+    isUploading = false;
+    uploadPending = false;
+  }
+}
