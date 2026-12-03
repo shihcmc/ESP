@@ -1,3 +1,10 @@
+96OL_HX711_wifi_261203
+esp32 c3，SSD1306 0.96吋 OLED(3.3V/GND/SDA接GPIO 5/SCL接GPIO 6)+hx711(3.3V/GND/DT接GPIO 7/SCK接GPIO 8)。
+每0.1秒輸出結果在螢幕上及Serial並暫存，當GPIO 9=GND時，連上wifi_SSID=RichAge_A5，把暫存數據以當下日期時間為檔名時間加入https://github.com/shihcmc/eps32-HT-data/blob/main/，
+例如 `2026-11-27-162234.json`
+hx711`E+-(紅/黑）A+-(綠/白)
+
+
 42OL_SHTC3_wifi_261202
 esp32 c3 mini oled 0.42，連接SHTC3(3.3V/GND/SDA接GPIO 5/SCL接GPIO 6)，加入每秒更新的時間戳記，每秒輸出結果在螢幕上及Serial。並每10分鐘連上wifi_SSID=RichAge_A5，把目前的日期時間及溫溼度加入https://github.com/shihcmc/eps32-HT-data/blob/main/，每天自動建立一個 GitHub JSON，例如 `A_2026-11-27.json`，當天後續資料追加到同一檔案，隔日自動換新檔，Wi-Fi 掉線每 30 秒重試，不反覆撞 `WiFi.begin()`
 
