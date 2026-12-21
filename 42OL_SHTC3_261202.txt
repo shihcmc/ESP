@@ -1,0 +1,475 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <U8g2lib.h>
+
+// =====================================================
+// I2C 共用
+// SDA = GPIO5
+// SCL = GPIO6
+// =====================================================
+
+#define SDA_PIN 5
+#define SCL_PIN 6
+
+#define SHTC3_ADDR 0x70
+
+// =====================================================
+// OLED 0.42" 72x40
+// =====================================================
+
+U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(
+  U8G2_R0,
+  U8X8_PIN_NONE,
+  SCL_PIN,
+  SDA_PIN
+);
+
+// =====================================================
+// SHTC3 Command
+// =====================================================
+
+bool sendSHTC3Command(uint16_t cmd)
+{
+  Wire.beginTransmission(SHTC3_ADDR);
+
+  Wire.write(cmd >> 8);
+  Wire.write(cmd & 0xFF);
+
+  return (Wire.endTransmission() == 0);
+}
+
+// =====================================================
+// CRC-8
+// =====================================================
+
+uint8_t shtCRC8(
+  const uint8_t *data,
+  int len
+)
+{
+  uint8_t crc = 0xFF;
+
+  for (int i = 0; i < len; i++)
+  {
+    crc ^= data[i];
+
+    for (int bit = 0; bit < 8; bit++)
+    {
+      if (crc & 0x80)
+      {
+        crc = (crc << 1) ^ 0x31;
+      }
+      else
+      {
+        crc <<= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+// =====================================================
+// 讀取 SHTC3
+// =====================================================
+
+bool readSHTC3(
+  float &temperature,
+  float &humidity
+)
+{
+  // Wake Up
+  if (!sendSHTC3Command(0x3517))
+  {
+    return false;
+  }
+
+  delay(1);
+
+  // Normal Power
+  // Temperature First
+  // Clock Stretching Disabled
+  if (!sendSHTC3Command(0x7866))
+  {
+    return false;
+  }
+
+  delay(15);
+
+  // 讀取 6 bytes
+  uint8_t count =
+    Wire.requestFrom(
+      (uint8_t)SHTC3_ADDR,
+      (uint8_t)6
+    );
+
+  if (count != 6)
+  {
+    return false;
+  }
+
+  uint8_t data[6];
+
+  for (int i = 0; i < 6; i++)
+  {
+    data[i] = Wire.read();
+  }
+
+  // CRC
+  if (shtCRC8(data, 2) != data[2])
+  {
+    Serial.println("Temperature CRC ERROR");
+    return false;
+  }
+
+  if (shtCRC8(&data[3], 2) != data[5])
+  {
+    Serial.println("Humidity CRC ERROR");
+    return false;
+  }
+
+  // RAW
+  uint16_t rawTemperature =
+    ((uint16_t)data[0] << 8) |
+    data[1];
+
+  uint16_t rawHumidity =
+    ((uint16_t)data[3] << 8) |
+    data[4];
+
+  // Temperature
+  temperature =
+    -45.0 +
+    175.0 *
+    ((float)rawTemperature / 65535.0);
+
+  // Humidity
+  humidity =
+    100.0 *
+    ((float)rawHumidity / 65535.0);
+
+  // Sleep
+  sendSHTC3Command(0xB098);
+
+  return true;
+}
+
+// =====================================================
+// 產生時間戳
+//
+// 格式：HH:MM:SS
+//
+// 這裡是 ESP32 開機後經過時間
+// =====================================================
+
+String getTimeStamp()
+{
+  unsigned long totalSeconds =
+    millis() / 1000;
+
+  unsigned long hours =
+    (totalSeconds / 3600) % 24;
+
+  unsigned long minutes =
+    (totalSeconds / 60) % 60;
+
+  unsigned long seconds =
+    totalSeconds % 60;
+
+  char buffer[9];
+
+  snprintf(
+    buffer,
+    sizeof(buffer),
+    "%02lu:%02lu:%02lu",
+    hours,
+    minutes,
+    seconds
+  );
+
+  return String(buffer);
+}
+
+// =====================================================
+// OLED 顯示
+// =====================================================
+
+void showData(
+  float temperature,
+  float humidity
+)
+{
+  u8g2.clearBuffer();
+
+  // 外框
+  u8g2.drawFrame(
+    0,
+    0,
+    72,
+    40
+  );
+
+  // ===================================================
+  // 第一行：時間
+  // ===================================================
+
+  u8g2.setFont(
+    u8g2_font_6x10_tf
+  );
+
+  String timestamp =
+    getTimeStamp();
+
+  // 置中
+  int timeWidth =
+    u8g2.getStrWidth(
+      timestamp.c_str()
+    );
+
+  int timeX =
+    (72 - timeWidth) / 2;
+
+  u8g2.drawStr(
+    timeX,
+    11,
+    timestamp.c_str()
+  );
+
+  // ===================================================
+  // 第二行：溫度
+  // ===================================================
+
+  u8g2.setCursor(
+    5,
+    23
+  );
+
+  u8g2.print("T:");
+
+  u8g2.print(
+    temperature,
+    1
+  );
+
+  u8g2.print("C");
+
+  // ===================================================
+  // 第三行：濕度
+  // ===================================================
+
+  u8g2.setCursor(
+    5,
+    35
+  );
+
+  u8g2.print("H:");
+
+  u8g2.print(
+    humidity,
+    1
+  );
+
+  u8g2.print("%");
+
+  // 更新 OLED
+  u8g2.sendBuffer();
+}
+
+// =====================================================
+// Error 畫面
+// =====================================================
+
+void showError()
+{
+  u8g2.clearBuffer();
+
+  u8g2.drawFrame(
+    0,
+    0,
+    72,
+    40
+  );
+
+  u8g2.setFont(
+    u8g2_font_6x10_tf
+  );
+
+  u8g2.drawStr(
+    5,
+    15,
+    "SHTC3"
+  );
+
+  u8g2.drawStr(
+    5,
+    30,
+    "ERROR"
+  );
+
+  u8g2.sendBuffer();
+}
+
+// =====================================================
+// I2C Scanner
+// =====================================================
+
+void scanI2C()
+{
+  Serial.println();
+  Serial.println("I2C Scan:");
+
+  int count = 0;
+
+  for (
+    uint8_t address = 1;
+    address < 127;
+    address++
+  )
+  {
+    Wire.beginTransmission(address);
+
+    uint8_t error =
+      Wire.endTransmission();
+
+    if (error == 0)
+    {
+      Serial.print("Found: 0x");
+
+      if (address < 0x10)
+      {
+        Serial.print("0");
+      }
+
+      Serial.println(
+        address,
+        HEX
+      );
+
+      count++;
+    }
+  }
+
+  Serial.print("Total: ");
+  Serial.println(count);
+  Serial.println();
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+  Serial.begin(115200);
+
+  delay(1000);
+
+  Serial.println();
+  Serial.println(
+    "ESP32-C3 OLED + SHTC3"
+  );
+
+  // 共用 I2C
+  Wire.begin(
+    SDA_PIN,
+    SCL_PIN
+  );
+
+  Wire.setClock(
+    100000
+  );
+
+  // 掃描 I2C
+  scanI2C();
+
+  // OLED
+  u8g2.begin();
+
+  u8g2.clearBuffer();
+
+  u8g2.setFont(
+    u8g2_font_6x10_tf
+  );
+
+  u8g2.drawStr(
+    6,
+    15,
+    "ESP32-C3"
+  );
+
+  u8g2.drawStr(
+    7,
+    29,
+    "SHTC3"
+  );
+
+  u8g2.sendBuffer();
+
+  delay(1000);
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+  float temperature;
+  float humidity;
+
+  if (
+    readSHTC3(
+      temperature,
+      humidity
+    )
+  )
+  {
+    // OLED
+    showData(
+      temperature,
+      humidity
+    );
+
+    // Serial
+    Serial.print(
+      getTimeStamp()
+    );
+
+    Serial.print(
+      " | Temperature: "
+    );
+
+    Serial.print(
+      temperature,
+      2
+    );
+
+    Serial.print(
+      " C"
+    );
+
+    Serial.print(
+      " | Humidity: "
+    );
+
+    Serial.print(
+      humidity,
+      2
+    );
+
+    Serial.println(
+      " %RH"
+    );
+  }
+  else
+  {
+    Serial.println(
+      "SHTC3 READ ERROR"
+    );
+
+    showError();
+  }
+
+  // 每秒更新
+  delay(1000);
+}
